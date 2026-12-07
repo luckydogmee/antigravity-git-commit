@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Background transparent; ~10% margin (active bounds ~14..114) -->
+  <path d="M40 24V86" stroke="#3B82F6" stroke-width="10" stroke-linecap="round"/>
+  <path d="M40 72C40 54 84 58 84 42" stroke="#3B82F6" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="40" cy="24" r="10" fill="#10B981" stroke="#1E293B" stroke-width="4"/>
+  <circle cx="40" cy="96" r="10" fill="#3B82F6" stroke="#1E293B" stroke-width="4"/>
+  <circle cx="84" cy="36" r="10" fill="#3B82F6" stroke="#1E293B" stroke-width="4"/>
+  <!-- AI Sparkle -->
+  <path d="M90 66L94.5 79.5L108 84L94.5 88.5L90 102L85.5 88.5L72 84L85.5 79.5L90 66Z" fill="#F59E0B" stroke="#1E293B" stroke-width="3" stroke-linejoin="round"/>
+</svg>

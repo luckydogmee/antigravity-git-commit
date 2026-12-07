@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "git-commit": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "GIT_COMMIT_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

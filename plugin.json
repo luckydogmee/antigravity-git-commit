@@ -1,0 +1,14 @@
+{
+  "name": "git-commit",
+  "displayName": "Git Commit",
+  "version": "1.0.0",
+  "description": "Visual Git Commit side pane with customizable AI commit message generation (native Antigravity AI + optional OpenAI-compatible API).",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/luckydogmee/antigravity-git-commit",
+  "repository": "https://github.com/luckydogmee/antigravity-git-commit",
+  "suggestedPrompts": [
+    "打开 Git Commit 面板查看当前仓库改动",
+    "按中文 Conventional Commits 规范为暂存区生成 commit 信息",
+    "打开 Git Commit 面板并检查未提交的文件差异"
+  ]
+}
