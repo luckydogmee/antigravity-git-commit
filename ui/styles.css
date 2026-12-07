@@ -46,15 +46,20 @@ button:disabled {
 }
 
 button.primary {
-  background: var(--color-background-info, #2563eb);
-  color: var(--color-text-inverse, #ffffff);
+  background: #2f74e8;
+  color: #ffffff;
   border-color: transparent;
   font-weight: 600;
 }
 
 button.primary:hover:not(:disabled) {
-  opacity: 0.92;
-  background: var(--color-background-info, #2563eb);
+  background: #2563eb;
+  color: #ffffff;
+}
+
+button.primary:active:not(:disabled) {
+  background: #1d4ed8;
+  color: #ffffff;
 }
 
 button.danger {
