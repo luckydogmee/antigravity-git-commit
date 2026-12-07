@@ -1142,8 +1142,8 @@ function renderSettingsCard(): HTMLElement {
           "button",
           {
             onClick: () => {
-              state.settingsBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
-              state.settingsModel = "gemini-2.5-flash";
+              state.settingsBaseUrl = "https://generativelanguage.googleapis.com/v1beta";
+              state.settingsModel = "gemini-3.5-flash-lite";
               render();
             },
           },
@@ -1186,7 +1186,7 @@ function renderSettingsCard(): HTMLElement {
       el("div", {
         className: "hint-text",
         textContent:
-          "💡 Google AI Pro 账号可在 aistudio.google.com 领取每月 $10 额度（或直接拿免费 Key），选「Gemini Flash」填入 Key 即可 1~2 秒无感知直出",
+          "💡 同时支持 AI Studio Key (AIza...) 与 Vertex AI Express Key (AQ....)：点「Gemini Flash」填入 Key 即可 1~2 秒无感知直出",
       })
     ),
     el(
