@@ -66,6 +66,7 @@ interface PublicSettings {
 
 interface UiPayload {
   ok: boolean;
+  bootstrapping?: boolean;
   error?: string | null;
   repoPath: string;
   recentRepos: string[];
@@ -161,6 +162,18 @@ let state: {
 let draftTimer: number | null = null;
 let toastTimer: number | null = null;
 let bgPollTimer: number | null = null;
+let initialRefreshStarted = false;
+
+function triggerInitialRefresh() {
+  if (initialRefreshStarted) return;
+  initialRefreshStarted = true;
+  const targetRepo = state.payload?.repoPath || "";
+  void runTool(
+    "app_refresh_all",
+    targetRepo ? { repoPath: targetRepo } : {},
+    { preserveUnsavedDraft: Boolean(state.payload) }
+  );
+}
 
 function stopBgPolling() {
   if (bgPollTimer !== null) {
@@ -1438,8 +1451,8 @@ function render() {
     headerCard.appendChild(tabsRow);
   }
 
-  // Add / Scan Repo Drawer (auto-opened when no managed repos or toggled open)
-  if (state.showRepoInput || managedRepos.length === 0) {
+  // Add / Scan Repo Drawer (auto-opened when no managed repos and not bootstrapping, or toggled open)
+  if (state.showRepoInput || (payload && !payload.bootstrapping && managedRepos.length === 0)) {
     headerCard.appendChild(renderAddProjectPanel(managedRepos));
   }
 
@@ -1483,7 +1496,20 @@ function render() {
     return;
   }
 
+  if (!payload) {
+    shell.appendChild(
+      el("div", { className: "card" }, el("div", { className: "empty-state", textContent: "正在连接 Git Commit 服务…" }))
+    );
+    root.appendChild(shell);
+    return;
+  }
+
   if (!snap) {
+    if (payload.bootstrapping) {
+      shell.appendChild(
+        el("div", { className: "card" }, el("div", { className: "empty-state", textContent: "正在刷新仓库状态…" }))
+      );
+    }
     root.appendChild(shell);
     return;
   }
@@ -1764,6 +1790,9 @@ app.ontoolresult = (result) => {
   const sc = (result?.structuredContent || null) as UiPayload | null;
   if (sc && typeof sc === "object" && "settings" in sc) {
     applyPayload(sc, { preserveUnsavedDraft: Boolean(state.payload) });
+    if (sc.bootstrapping) {
+      triggerInitialRefresh();
+    }
     render();
   }
 };
@@ -1780,8 +1809,18 @@ async function init() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
+  if (state.payload?.bootstrapping) {
+    triggerInitialRefresh();
+    return;
+  }
+
   if (!state.payload) {
-    await runTool("app_get_state", {}, { preserveUnsavedDraft: false });
+    await new Promise((r) => window.setTimeout(r, 120));
+  }
+  if (!state.payload) {
+    triggerInitialRefresh();
+  } else if (state.payload.bootstrapping) {
+    triggerInitialRefresh();
   } else {
     render();
   }

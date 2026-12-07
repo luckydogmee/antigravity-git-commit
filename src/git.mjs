@@ -116,17 +116,30 @@ export function stripWrappingQuotes(input) {
   return input.trim().replace(/^["']+|["']+$/g, "").trim();
 }
 
+const repoRootCache = new Map();
+
 export async function findRepoRoot(dirPath) {
   const cleaned = stripWrappingQuotes(dirPath);
   if (!cleaned) return null;
   const candidate = resolve(cleaned);
-  if (!existsSync(candidate)) return null;
+  if (!existsSync(candidate)) {
+    repoRootCache.delete(candidate.toLowerCase());
+    return null;
+  }
+  const cacheKey = candidate.toLowerCase();
+  const cached = repoRootCache.get(cacheKey);
+  if (cached && existsSync(cached)) {
+    return cached;
+  }
   try {
     const stat = statSync(candidate);
     const cwd = stat.isDirectory() ? candidate : dirname(candidate);
     const { stdout } = await execGit(["rev-parse", "--show-toplevel"], cwd);
     const root = stdout.trim();
-    return root ? resolve(root).replace(/\\/g, "/") : null;
+    if (!root) return null;
+    const norm = resolve(root).replace(/\\/g, "/");
+    repoRootCache.set(cacheKey, norm);
+    return norm;
   } catch {
     return null;
   }
@@ -194,7 +207,12 @@ export async function getRepoSnapshot(repoPath) {
     throw new Error(`路径不是有效的 Git 仓库: ${repoPath}`);
   }
 
-  const { stdout: statusOut } = await execGit(["status", "--porcelain=v1", "-b", "-uall"], root);
+  const [{ stdout: statusOut }, logOut] = await Promise.all([
+    execGit(["status", "--porcelain=v1", "-b", "-uall"], root),
+    execGit(["log", "-n", "8", "--pretty=format:%h%x1f%s%x1f%cr%x1f%an"], root)
+      .then((r) => r.stdout)
+      .catch(() => ""),
+  ]);
   const lines = statusOut.split(/\r?\n/).filter((l) => l.length > 0);
 
   let branchInfo = {
@@ -253,22 +271,15 @@ export async function getRepoSnapshot(repoPath) {
     }
   }
 
-  let recentCommits = [];
-  try {
-    const { stdout: logOut } = await execGit(
-      ["log", "-n", "8", "--pretty=format:%h%x1f%s%x1f%cr%x1f%an"],
-      root
-    );
-    recentCommits = logOut
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((row) => {
-        const [hash = "", subject = "", relativeTime = "", author = ""] = row.split("\x1f");
-        return { hash, subject, relativeTime, author };
-      });
-  } catch {
-    recentCommits = [];
-  }
+  const recentCommits = logOut
+    ? logOut
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((row) => {
+          const [hash = "", subject = "", relativeTime = "", author = ""] = row.split("\x1f");
+          return { hash, subject, relativeTime, author };
+        })
+    : [];
 
   return {
     repoPath: root,
@@ -277,6 +288,24 @@ export async function getRepoSnapshot(repoPath) {
     unstaged,
     untracked,
     recentCommits,
+  };
+}
+
+export function summaryFromSnapshot(snapshot) {
+  return {
+    repoPath: snapshot.repoPath,
+    name: basename(snapshot.repoPath) || snapshot.repoPath,
+    branch: snapshot.branch,
+    upstream: snapshot.upstream,
+    ahead: snapshot.ahead,
+    behind: snapshot.behind,
+    isInitialCommit: snapshot.isInitialCommit,
+    stagedCount: snapshot.staged.length,
+    unstagedCount: snapshot.unstaged.length,
+    untrackedCount: snapshot.untracked.length,
+    totalChanges:
+      snapshot.staged.length + snapshot.unstaged.length + snapshot.untracked.length,
+    valid: true,
   };
 }
 

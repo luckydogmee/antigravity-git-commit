@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -23,6 +23,7 @@ import {
   scanReposInDir,
   stageFiles,
   stripWrappingQuotes,
+  summaryFromSnapshot,
   unstageFiles,
 } from "./git.mjs";
 import {
@@ -65,6 +66,30 @@ function fileUriToPath(uri) {
   }
 }
 
+const NORM_PLUGIN_ROOT = resolve(PLUGIN_ROOT).replace(/\\/g, "/").toLowerCase();
+const CACHE_TTL_MS = 15_000;
+let cachedPayload = null;
+let cachedAt = 0;
+
+function invalidatePayloadCache() {
+  cachedPayload = null;
+  cachedAt = 0;
+}
+
+async function listRootsWithTimeout(timeoutMs = 800) {
+  try {
+    const clientCaps = server.server.getClientCapabilities?.();
+    if (!clientCaps?.roots) return [];
+    const res = await Promise.race([
+      server.server.listRoots(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("listRoots timeout")), timeoutMs)),
+    ]);
+    return Array.isArray(res?.roots) ? res.roots : [];
+  } catch {
+    return [];
+  }
+}
+
 async function resolveRepo(explicitRepoPath) {
   const cleanedExplicit = stripWrappingQuotes(explicitRepoPath);
   if (cleanedExplicit) {
@@ -79,34 +104,7 @@ async function resolveRepo(explicitRepoPath) {
     };
   }
 
-  // Try MCP client roots if supported
-  try {
-    const clientCaps = server.server.getClientCapabilities?.();
-    if (clientCaps?.roots) {
-      const rootsRes = await server.server.listRoots();
-      const roots = Array.isArray(rootsRes?.roots) ? rootsRes.roots : [];
-      for (const r of roots) {
-        const fsPath = fileUriToPath(r?.uri);
-        if (!fsPath) continue;
-        const root = await findRepoRoot(fsPath);
-        if (root) {
-          setActiveRepo(root);
-          return { repoPath: root, error: null };
-        }
-      }
-    }
-  } catch {
-    // Client does not expose roots or timed out; continue to fallbacks
-  }
-
-  // Try process.cwd()
-  const cwdRoot = await findRepoRoot(process.cwd());
-  if (cwdRoot) {
-    setActiveRepo(cwdRoot);
-    return { repoPath: cwdRoot, error: null };
-  }
-
-  // Try last saved activeRepoPath or first valid managedRepos entry
+  // 1. Saved activeRepoPath or first valid managedRepos entry (instant, zero IPC)
   const state = loadState();
   if (state.activeRepoPath) {
     const savedRoot = await findRepoRoot(state.activeRepoPath);
@@ -123,9 +121,64 @@ async function resolveRepo(explicitRepoPath) {
     }
   }
 
+  // 2. process.cwd() (skip if it resolves to the plugin's own repository)
+  const cwdRoot = await findRepoRoot(process.cwd());
+  if (cwdRoot && cwdRoot.toLowerCase() !== NORM_PLUGIN_ROOT) {
+    setActiveRepo(cwdRoot);
+    return { repoPath: cwdRoot, error: null };
+  }
+
+  // 3. Last resort: MCP client roots with strict 800ms timeout
+  const roots = await listRootsWithTimeout(800);
+  for (const r of roots) {
+    const fsPath = fileUriToPath(r?.uri);
+    if (!fsPath) continue;
+    const root = await findRepoRoot(fsPath);
+    if (root) {
+      setActiveRepo(root);
+      return { repoPath: root, error: null };
+    }
+  }
+
   return {
     repoPath: null,
     error: "未检测到 Git 仓库，请点击上方「＋ 添加项目」选择本地文件夹或扫描工作区",
+  };
+}
+
+function buildBootstrapPayload() {
+  if (cachedPayload && cachedPayload.ok && Date.now() - cachedAt < CACHE_TTL_MS) {
+    return { ...cachedPayload, bootstrapping: false };
+  }
+  const state = loadState();
+  const settings = getPublicSettings();
+  const managedRepos = state.managedRepos.map((p) => ({
+    repoPath: p,
+    name: basename(p) || p,
+    branch: "...",
+    upstream: "",
+    ahead: 0,
+    behind: 0,
+    isInitialCommit: false,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    totalChanges: 0,
+    valid: true,
+  }));
+  const targetRepo = state.activeRepoPath || state.managedRepos[0] || "";
+  const draft = targetRepo ? getDraft(targetRepo) : { message: "", intent: "", updatedAt: 0 };
+
+  return {
+    ok: Boolean(targetRepo) || managedRepos.length === 0,
+    bootstrapping: true,
+    error: targetRepo ? null : "未检测到 Git 仓库，请点击上方「＋ 添加项目」选择本地文件夹或扫描工作区",
+    repoPath: targetRepo,
+    recentRepos: state.recentRepos,
+    managedRepos,
+    snapshot: null,
+    draft,
+    settings,
   };
 }
 
@@ -133,13 +186,14 @@ async function buildUiPayload(explicitRepoPath, extra = {}) {
   const { repoPath, error } = await resolveRepo(explicitRepoPath);
   const state = loadState();
   const settings = getPublicSettings();
-  const managedRepos = await Promise.all(
-    state.managedRepos.map((p) => getRepoSummary(p))
-  );
 
   if (!repoPath) {
+    const managedRepos = await Promise.all(
+      state.managedRepos.map((p) => getRepoSummary(p))
+    );
     return {
       ok: false,
+      bootstrapping: false,
       error,
       repoPath: "",
       recentRepos: state.recentRepos,
@@ -151,10 +205,24 @@ async function buildUiPayload(explicitRepoPath, extra = {}) {
     };
   }
 
-  const snapshot = await getRepoSnapshot(repoPath);
+  const activeLower = repoPath.toLowerCase();
+  const otherRepos = state.managedRepos.filter((p) => p.toLowerCase() !== activeLower);
+  const [snapshot, otherSummaries] = await Promise.all([
+    getRepoSnapshot(repoPath),
+    Promise.all(otherRepos.map((p) => getRepoSummary(p))),
+  ]);
+
+  const activeSummary = summaryFromSnapshot(snapshot);
+  const summaryMap = new Map(otherSummaries.map((s) => [s.repoPath.toLowerCase(), s]));
+  summaryMap.set(activeSummary.repoPath.toLowerCase(), activeSummary);
+  const managedRepos = state.managedRepos.map(
+    (p) => summaryMap.get(p.toLowerCase()) || activeSummary
+  );
+
   const draft = getDraft(snapshot.repoPath);
-  return {
+  const result = {
     ok: true,
+    bootstrapping: false,
     error: null,
     repoPath: snapshot.repoPath,
     recentRepos: state.recentRepos,
@@ -164,6 +232,12 @@ async function buildUiPayload(explicitRepoPath, extra = {}) {
     settings,
     ...extra,
   };
+
+  if (Object.keys(extra).length === 0) {
+    cachedPayload = result;
+    cachedAt = Date.now();
+  }
+  return result;
 }
 
 function okResult(text, structuredContent) {
@@ -238,8 +312,23 @@ registerAppTool(
   },
   async ({ repoPath, draftMessage, intent } = {}) => {
     try {
+      const isEntrypointLaunch =
+        !stripWrappingQuotes(repoPath) &&
+        typeof draftMessage !== "string" &&
+        typeof intent !== "string";
+      if (isEntrypointLaunch) {
+        const boot = buildBootstrapPayload();
+        return okResult(
+          boot.repoPath
+            ? `Git Commit 面板已启动：${boot.repoPath}`
+            : "Git Commit 面板已启动（请选择仓库）。",
+          boot
+        );
+      }
+
       const resolved = await resolveRepo(repoPath);
       if (resolved.repoPath && (typeof draftMessage === "string" || typeof intent === "string")) {
+        invalidatePayloadCache();
         saveDraft(resolved.repoPath, {
           message: typeof draftMessage === "string" ? draftMessage : undefined,
           intent: typeof intent === "string" ? intent : undefined,
@@ -369,6 +458,7 @@ registerAppTool(
         return errResult(`该路径不是有效的 Git 仓库：${cleaned || repoPath}`);
       }
       setActiveRepo(root);
+      invalidatePayloadCache();
       const payload = await buildUiPayload(root);
       return okResult(`已切换仓库：${root}`, payload);
     } catch (err) {
@@ -396,6 +486,7 @@ registerAppTool(
         return errResult(`该路径不是有效的 Git 仓库：${cleaned || repoPath}`);
       }
       addManagedRepo(root);
+      invalidatePayloadCache();
       const payload = await buildUiPayload(root);
       return okResult(`已添加并切换到仓库：${root}`, payload);
     } catch (err) {
@@ -418,6 +509,7 @@ registerAppTool(
   async ({ repoPath }) => {
     try {
       const state = removeManagedRepo(repoPath);
+      invalidatePayloadCache();
       const payload = await buildUiPayload(state.activeRepoPath || undefined);
       return okResult(`已移除项目：${repoPath}`, payload);
     } catch (err) {
@@ -472,6 +564,7 @@ registerAppTool(
       const root = await findRepoRoot(picked.path);
       if (root) {
         addManagedRepo(root);
+        invalidatePayloadCache();
         const payload = await buildUiPayload(root, { pickedPath: root });
         return okResult(`已添加仓库：${root}`, payload);
       }
@@ -502,6 +595,7 @@ registerAppTool(
   },
   async ({ repoPath } = {}) => {
     try {
+      invalidatePayloadCache();
       const payload = await buildUiPayload(repoPath);
       return okResult("已刷新全部项目状态", payload);
     } catch (err) {
@@ -526,6 +620,7 @@ registerAppTool(
   async ({ repoPath, paths, all }) => {
     try {
       const snapshot = await stageFiles(repoPath, paths, Boolean(all));
+      invalidatePayloadCache();
       const payload = await buildUiPayload(snapshot.repoPath);
       return okResult("已暂存", payload);
     } catch (err) {
@@ -550,6 +645,7 @@ registerAppTool(
   async ({ repoPath, paths, all }) => {
     try {
       const snapshot = await unstageFiles(repoPath, paths, Boolean(all));
+      invalidatePayloadCache();
       const payload = await buildUiPayload(snapshot.repoPath);
       return okResult("已取消暂存", payload);
     } catch (err) {
@@ -574,6 +670,7 @@ registerAppTool(
   async ({ repoPath, path, untracked }) => {
     try {
       const snapshot = await discardFile(repoPath, path, Boolean(untracked));
+      invalidatePayloadCache();
       const payload = await buildUiPayload(snapshot.repoPath);
       return okResult(`已丢弃改动：${path}`, payload);
     } catch (err) {
@@ -623,6 +720,7 @@ registerAppTool(
       const root = await findRepoRoot(repoPath);
       const target = root || repoPath;
       const draft = saveDraft(target, { message: draftMessage, intent });
+      invalidatePayloadCache();
       return okResult("ok", { ok: true, draft });
     } catch (err) {
       return errResult(err.message);
@@ -654,6 +752,7 @@ registerAppTool(
       });
       // Clear message draft after successful commit (keep intent clean too)
       saveDraft(res.snapshot.repoPath, { message: "", intent: "" });
+      invalidatePayloadCache();
       const payload = await buildUiPayload(res.snapshot.repoPath, {
         commitHash: res.commitHash,
         commitOutput: res.commitOutput,
@@ -681,6 +780,7 @@ registerAppTool(
   async ({ repoPath, setUpstream }) => {
     try {
       const pushResult = await pushChanges(repoPath, { setUpstream: Boolean(setUpstream) });
+      invalidatePayloadCache();
       const payload = await buildUiPayload(pushResult.snapshot.repoPath, {
         pushResult,
       });
@@ -727,6 +827,7 @@ registerAppTool(
   async ({ customPrompt, defaultPush, externalApi } = {}) => {
     try {
       saveConfig({ customPrompt, defaultPush, externalApi });
+      invalidatePayloadCache();
       const settings = getPublicSettings();
       return okResult("设置已保存", { ok: true, settings });
     } catch (err) {
@@ -812,6 +913,7 @@ registerAppTool(
         message: generated.message,
         intent: typeof intent === "string" ? intent : undefined,
       });
+      invalidatePayloadCache();
       return okResult("生成成功", {
         ok: true,
         message: generated.message,
